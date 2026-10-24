@@ -11,6 +11,7 @@ import calibrationRoutes from './calibrationRoutes.js';
 import collarRegistryRoutes from './collarRegistryRoutes.js';
 import animalRoutes from './animalRoutes.js';
 import fieldTransitionRoutes from './fieldTransitionRoutes.js';
+import timeRoutes from './timeRoutes.js';
 
 const router = express.Router();
 
@@ -26,5 +27,6 @@ router.use('/calibration', calibrationRoutes);
 router.use('/bases', collarRegistryRoutes);
 router.use('/animals', animalRoutes);
 router.use('/farms', fieldTransitionRoutes);
+router.use(timeRoutes);
 
 export default router;
