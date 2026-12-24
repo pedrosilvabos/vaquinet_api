@@ -380,7 +380,7 @@ export async function getOverview(
         protectedDb
           .from("latest_animal_activity_baseline")
           .select("animal_id,farm_id,version,status,assessment,candidate_assessment,consecutive_recovery_windows,metric,current_score_avg,expected_score_avg,deviation_percent,robust_z,duration_minutes,anomaly_since,sample_days,sample_count,confidence,data_quality,time_bucket,timezone,observed_at"),
-        publicDb
+        protectedDb
           .from("base_status")
           .select(
             "id,base_id,status_type,status_data,observed_at,battery_mv,battery_percent,created_at",
