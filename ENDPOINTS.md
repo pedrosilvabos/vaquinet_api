@@ -344,7 +344,9 @@ Mounted under `/opastor/bases`.
 
 ### `POST /opastor/bases/status` 🔒
 
-Base heartbeat/status ingestion.
+Base heartbeat/status ingestion. Existing legacy bodies retain their `{ "ok": true }`
+response. Every write now requires a bearer token explicitly provisioned for the
+submitted `base_id`.
 
 Example body:
 
@@ -352,14 +354,77 @@ Example body:
 {
   "base_id": "base_001",
   "status_type": "heartbeat",
-  "status_data": {
-    "backhaul_name": "MEO",
-    "backhaul_signal_percent": "80",
-    "base_battery_percent": 92,
-    "base_vbus": true
-  }
+  "battery_voltage": 3.8,
+  "battery_percent": 45,
+  "backhaul_name": "MEO",
+  "backhaul_signal_percent": "80"
 }
 ```
+
+Identified Base battery measurement (new contract):
+
+```json
+{
+  "base_id": "base_001",
+  "producer_namespace": "base:install-01",
+  "event_key": "42",
+  "payload_digest": "sha256:d439c65b59b9d15b76cc6c477ced8b0656084e2cc16c77988fc6ceb1b3a4cb56",
+  "observed_at": "2026-12-24T18:30:00.000Z",
+  "battery_mv": 3875,
+  "battery_percent": 45
+}
+```
+
+`battery_percent` is an optional estimate. For digesting, it is normalized to
+`null` when absent. `observed_at` must be canonical UTC with exactly three
+fractional digits. The digest is SHA-256 over UTF-8 bytes of compact JSON with
+keys in lexicographic order and no whitespace:
+
+```text
+{"base_id":"base_001","battery_mv":3875,"battery_percent":45,"observed_at":"2026-12-24T18:30:00.000Z"}
+```
+
+Test vector when `battery_percent` is absent/null:
+
+```text
+{"base_id":"base_001","battery_mv":3875,"battery_percent":null,"observed_at":"2026-12-24T18:30:00.000Z"}
+sha256:f9f1af2aa202a17fcfdaefcae95fc66063d9e02c04668431c6fc7683ff56ffed
+```
+
+First persistence returns `201` and `storage.status = "stored"`; a matching
+replay returns `200` and `"already_stored"`; a key reused with a different
+digest returns `409` without a receipt. The receipt includes protocol version,
+event key, digest, persisted event id, `analysis.status`, and `retryable: false`
+for compatibility with the Base delivery coordinator. `created_at` is the
+server receipt time; `observed_at` is supplied by the Base and is never
+manufactured by the API.
+
+Successful receipt example:
+
+```json
+{
+  "protocol_version": 1,
+  "event_key": "42",
+  "payload_digest": "sha256:d439c65b59b9d15b76cc6c477ced8b0656084e2cc16c77988fc6ceb1b3a4cb56",
+  "storage": { "status": "stored", "event_id": "550e8400-e29b-41d4-a716-446655440000" },
+  "analysis": { "status": "complete" },
+  "retryable": false,
+  "observed_at": "2026-12-24T18:30:00.000Z",
+  "created_at": "2026-12-24T18:30:02.000Z"
+}
+```
+
+### Base status reads 🔒
+
+| Method | Path | Behavior |
+|---|---|---|
+| GET | `/opastor/bases/:baseId/status/latest` | Latest identified measurement by `observed_at` |
+| GET | `/opastor/bases/:baseId/status/history?limit=50&cursor=<opaque>` | Bounded keyset-paginated history, ordered by `observed_at DESC, id DESC` |
+
+Both reads require a token authorized for the requested Base. Limits are capped
+at 100. The existing farm overview continues to expose legacy `status_data`,
+including `battery_percent`, while selecting identified Base status by
+observation time rather than late arrival time.
 
 ---
 
@@ -487,3 +552,39 @@ The field-transition body is:
 The baseline endpoint uses `maybeSingle()` on
 `public.latest_animal_activity_baseline`, so a missing baseline is a valid
 domain state. Database/query failures remain operational errors.
+
+## Base status telemetry rollout and provisioning
+
+`base_status` is accessed through the API service-role client. No Flutter or
+other application code directly queries the table; Flutter obtains Base cards
+through the existing farm overview API. The migration revokes table privileges
+from `PUBLIC`, `anon`, and `authenticated` while retaining `service_role`
+access. Do not put device/API bearer credentials in Flutter.
+
+Provision each existing Base API token through the trusted database
+administrative channel before deploying the new API. Do not paste token values
+into SQL or logs. Resolve the token row by a reviewed, non-secret label or ID,
+confirm its intended Base out of band, then grant the mapping:
+
+```sql
+-- Replace only with reviewed UUID and Base ID values; neither is a token.
+insert into public.api_token_base_access (api_token_id, base_id)
+values ('<api_tokens.id UUID>', '<bases.id>')
+on conflict (api_token_id, base_id) do nothing;
+```
+
+The mapping is intentionally not writable by the API or direct anon/authenticated
+clients. Restrict its provisioning to trusted database administrators.
+
+Deployment order:
+
+1. Apply `20261224120000_add_base_status_telemetry.sql`.
+2. Provision and verify token-to-Base mappings for existing Base callers.
+3. Deploy the API version containing identified Base telemetry.
+4. Verify legacy Base status calls still return `201 {"ok":true}` and that
+   existing Flutter farm-overview cards still receive `status_data` fields.
+
+Future Flutter history access should call the API history endpoint under farm
+ownership authorization. It should use the user's authorized application
+session, never a hardware bearer token; the current Base status model/card
+remains compatible with the preserved `status_data` response.

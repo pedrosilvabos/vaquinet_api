@@ -1,5 +1,5 @@
 // middleware/auth.js
-import { opastorDb as supabase } from '../config/supabase.js';
+import { getOpastorServiceDb } from '../config/supabase.js';
 
 export async function requireBearerToken(req, res, next) {
   const auth = req.headers.authorization;
@@ -10,7 +10,7 @@ export async function requireBearerToken(req, res, next) {
 
   const token = auth.split(' ')[1];
 
-  const { data, error } = await supabase
+  const { data, error } = await getOpastorServiceDb()
     .from('api_tokens')
     .select('id, is_active, expires_at')
     .eq('token', token)
