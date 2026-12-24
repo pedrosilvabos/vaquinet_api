@@ -215,24 +215,45 @@ function normalizeBaseStatus(row) {
     status_type: row.status_type,
     status_data: {
       ...statusData,
+      ...(row.battery_mv != null ? { battery_mv: row.battery_mv } : {}),
+      ...(row.battery_percent != null
+        ? { battery_percent: row.battery_percent }
+        : {}),
       backhaul_name:
         statusData.backhaul_name ?? statusData.operator_name ?? null,
       backhaul_signal_percent:
         statusData.backhaul_signal_percent ?? statusData.signal_percent ?? null,
     },
+    observed_at: row.observed_at ?? null,
     created_at: row.created_at,
   };
+}
+
+function baseStatusOrderingTime(row) {
+  const timestamp = row?.observed_at ?? row?.created_at;
+  const value = Date.parse(timestamp);
+  return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+}
+
+function isNewerBaseStatus(candidate, current) {
+  const candidateTime = baseStatusOrderingTime(candidate);
+  const currentTime = baseStatusOrderingTime(current);
+  return candidateTime > currentTime ||
+    (candidateTime === currentTime && String(candidate.id ?? "") > String(current.id ?? ""));
 }
 
 function latestByBaseId(rows) {
   const byBase = new Map();
 
   for (const row of rows || []) {
-    if (!row?.base_id || byBase.has(row.base_id)) continue;
-    byBase.set(row.base_id, normalizeBaseStatus(row));
+    if (!row?.base_id) continue;
+    const previous = byBase.get(row.base_id);
+    if (!previous || isNewerBaseStatus(row, previous)) {
+      byBase.set(row.base_id, row);
+    }
   }
 
-  return [...byBase.values()];
+  return [...byBase.values()].map(normalizeBaseStatus);
 }
 
 function normalizeBehavior(row) {
@@ -361,8 +382,11 @@ export async function getOverview(
           .select("animal_id,farm_id,version,status,assessment,candidate_assessment,consecutive_recovery_windows,metric,current_score_avg,expected_score_avg,deviation_percent,robust_z,duration_minutes,anomaly_since,sample_days,sample_count,confidence,data_quality,time_bucket,timezone,observed_at"),
         publicDb
           .from("base_status")
-          .select("base_id,status_type,status_data,created_at")
+          .select(
+            "id,base_id,status_type,status_data,observed_at,battery_mv,battery_percent,created_at",
+          )
           .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
           .limit(1000),
         publicDb
           .from("node_events")
