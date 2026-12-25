@@ -342,7 +342,7 @@ function deriveGpsConfigState(desiredConfig, latestEvent) {
 }
 
 export async function getOverview(
-  _req,
+  req,
   res,
   { publicDb = supabase, privilegedDb = null } = {},
 ) {
@@ -361,6 +361,7 @@ export async function getOverview(
         baseStatusResult,
         recentEventsResult,
         assignmentsResult,
+        farmsBasesResult,
       ] = await Promise.all([
         publicDb
           .from("nodes")
@@ -398,6 +399,9 @@ export async function getOverview(
           .from("animal_node_assignments")
           .select("animal_id,node_id,farm_id,assigned_at,unassigned_at")
           .is("unassigned_at", null),
+        req.authorizedFarmId
+          ? protectedDb.from("bases").select("id").eq("farm_id", req.authorizedFarmId)
+          : protectedDb.from("bases").select("id"),
       ]);
 
       if (nodesResult.error) throw nodesResult.error;
@@ -408,6 +412,7 @@ export async function getOverview(
       if (baseStatusResult.error) throw baseStatusResult.error;
       if (recentEventsResult.error) throw recentEventsResult.error;
       if (assignmentsResult.error) throw assignmentsResult.error;
+      if (farmsBasesResult.error) throw farmsBasesResult.error;
 
       const gpsConfigByNodeId = new Map(
         (gpsConfigResult.data || []).map((row) => [row.node_id, row]),
@@ -492,10 +497,16 @@ export async function getOverview(
         };
       });
 
+      const farmNodeIds = new Set((assignmentsResult.data || [])
+        .filter((assignment) => assignment.farm_id === req.authorizedFarmId)
+        .map((assignment) => assignment.node_id));
+      const farmBaseIds = new Set((farmsBasesResult.data || []).map((base) => base.id));
       res.json({
-        nodes,
-        bases: latestByBaseId(baseStatusResult.data),
-        herd_activity: herdActivity.status === 'active' ? herdActivity : null,
+        nodes: req.authorizedFarmId ? nodes.filter((node) => farmNodeIds.has(node.node_id)) : nodes,
+        bases: req.authorizedFarmId
+          ? latestByBaseId(baseStatusResult.data).filter((base) => farmBaseIds.has(base.base_id))
+          : latestByBaseId(baseStatusResult.data),
+        herd_activity: req.authorizedFarmId ? null : (herdActivity.status === 'active' ? herdActivity : null),
       });
     } catch (err) {
       console.error("[GET] Farm overview failed:", err.message);

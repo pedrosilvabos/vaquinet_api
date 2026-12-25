@@ -106,9 +106,9 @@ test('baseline query failure is not converted into a missing-history result', as
   );
 });
 
-function overviewDb({ baseline = [], baselineError = null } = {}) {
+function overviewDb({ baseline = [], baselineError = null, assignments = [], bases = [], nodes } = {}) {
   const publicResults = {
-    nodes: [{ id: 'node-1', name: 'Demo Cow 01', created_at: '2026-10-01T00:00:00Z' }],
+    nodes: nodes ?? [{ id: 'node-1', name: 'Demo Cow 01', created_at: '2026-10-01T00:00:00Z' }],
     node_gps_config: [],
     latest_node_events: [{
       id: 'event-1', node_id: 'node-1', base_id: 'base-1', event_type: 'STATUS',
@@ -121,7 +121,8 @@ function overviewDb({ baseline = [], baselineError = null } = {}) {
   return {
     from(table) {
       if (table === 'latest_animal_activity_baseline') return query(baseline, baselineError);
-      if (table === 'animal_node_assignments') return query([]);
+      if (table === 'animal_node_assignments') return query(assignments);
+      if (table === 'bases') return query(bases);
       return query(publicResults[table] ?? []);
     },
   };
@@ -184,6 +185,34 @@ test('farm overview exposes semantic activity interpretation alongside the raw b
   assert.equal(res.body.nodes[0].activity_baseline.status, 'learning');
   assert.equal(res.body.nodes[0].activity_interpretation.state, 'learning');
   assert.equal(res.body.nodes[0].activity_interpretation.action, 'none');
+});
+
+test('farm overview returns only nodes and Base telemetry owned by the authorized farm', async () => {
+  const res = response();
+  await getOverview({ authorizedFarmId: 'farm-1' }, res, {
+    publicDb: overviewDb({
+      nodes: [
+        { id: 'node-1', name: 'Farm 1 node', created_at: '2026-10-01T00:00:00Z' },
+        { id: 'node-2', name: 'Farm 2 node', created_at: '2026-10-01T00:00:00Z' },
+      ],
+      assignments: [
+        { animal_id: 'animal-1', node_id: 'node-1', farm_id: 'farm-1' },
+        { animal_id: 'animal-2', node_id: 'node-2', farm_id: 'farm-2' },
+      ],
+      bases: [{ id: 'base-1' }],
+    }),
+    privilegedDb: overviewDb({
+      assignments: [
+        { animal_id: 'animal-1', node_id: 'node-1', farm_id: 'farm-1' },
+        { animal_id: 'animal-2', node_id: 'node-2', farm_id: 'farm-2' },
+      ],
+      bases: [{ id: 'base-1' }],
+    }),
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.nodes.map((node) => node.node_id), ['node-1']);
+  assert.deepEqual(res.body.bases, []);
+  assert.equal(res.body.herd_activity, null);
 });
 
 test('dedicated baseline endpoint returns a valid empty state', async () => {

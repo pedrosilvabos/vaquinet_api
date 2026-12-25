@@ -9,6 +9,7 @@ import * as mqttService from './utils/mqttService.js';
 import opastorRouter from './routes/oPastor/index.js';
 import trailsRouter from './routes/trails/index.js';
 import farmRouter from './routes/farmRoutes.js';
+import userBaseRouter from './routes/userBaseRoutes.js';
 
 dotenv.config();
 
@@ -28,6 +29,7 @@ app.get('/health', (_req, res) => {
 
 // Domain mounting
 app.use('/farm', farmRouter);
+app.use('/user/bases', userBaseRouter);
 app.use('/opastor', opastorRouter);
 app.use('/trails', trailsRouter);
 
