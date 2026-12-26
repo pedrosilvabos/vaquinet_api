@@ -436,7 +436,17 @@ const nodeService = {
   async getAllNodes(req, res) {
     console.log("[GET] Fetching all nodes");
     try {
-      const { data, error } = await supabase.from('nodes').select('*');
+      let query = supabase.from('nodes').select('*');
+      if (req.authorizedBaseIds) {
+        const { data: registry, error: registryError } = await supabase
+          .from('base_collar_registry').select('cow_id')
+          .eq('active', true).in('base_id', req.authorizedBaseIds);
+        if (registryError) throw registryError;
+        const ids = [...new Set((registry ?? []).map((row) => row.cow_id).filter(Boolean))];
+        if (!ids.length) return res.json([]);
+        query = query.in('id', ids);
+      }
+      const { data, error } = await query;
       if (error) throw error;
       res.json(data);
     } catch (err) {

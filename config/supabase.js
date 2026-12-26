@@ -17,7 +17,7 @@ function makeClient(urlEnv, keyEnv) {
 // One client per project
 export const opastorDb = makeClient(
   'SUPABASE_OPASTOR_URL',
-  'SUPABASE_OPASTOR_KEY',
+  'SUPABASE_OPASTOR_SERVICE_ROLE_KEY',
 );
 
 // Keep privileged access isolated from the general application client.  The
@@ -26,10 +26,7 @@ export const opastorDb = makeClient(
 let opastorServiceDb;
 export function getOpastorServiceDb() {
   if (!opastorServiceDb) {
-    opastorServiceDb = makeClient(
-      'SUPABASE_OPASTOR_URL',
-      'SUPABASE_OPASTOR_SERVICE_ROLE_KEY',
-    );
+    opastorServiceDb = opastorDb;
   }
   return opastorServiceDb;
 }

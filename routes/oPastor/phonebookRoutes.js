@@ -5,17 +5,17 @@ import {
   addContact,
   deleteContactById,
 } from '../../services/oPastor/phonebookService.js';
-import { requireBearerToken } from '../../middleware/auth.js';
+import { requireBearerToken, requireApiScope, requireDeviceScope } from '../../middleware/auth.js';
 
 const router = express.Router();
 
 // list all contacts
-router.get('/', getAllContacts);
+router.get('/', requireBearerToken, requireDeviceScope, getAllContacts);
 
 // add new contact
-router.post('/', requireBearerToken, addContact);
+router.post('/', requireBearerToken, requireApiScope('phonebook:write'), addContact);
 
 // delete by id (optional)
-router.delete('/:id', requireBearerToken, deleteContactById);
+router.delete('/:id', requireBearerToken, requireApiScope('phonebook:write'), deleteContactById);
 
 export default router;

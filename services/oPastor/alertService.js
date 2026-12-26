@@ -3,6 +3,12 @@ import { opastorDb as supabase } from '../../config/supabase.js';
 
 export async function getAllAlerts(req, res) {
   try {
+    const baseIds = req.authorizedBaseIds ?? [];
+    const { data: registry, error: registryError } = await supabase
+      .from('base_collar_registry').select('cow_id')
+      .eq('active', true).in('base_id', baseIds);
+    if (registryError) throw registryError;
+    const cowIds = new Set((registry ?? []).map((row) => row.cow_id).filter(Boolean));
     const { data, error } = await supabase.from('alerts').select('*').order('timestamp', { ascending: false });
 
     if (error) {
@@ -10,7 +16,7 @@ export async function getAllAlerts(req, res) {
       return res.status(500).json({ error: 'Failed to fetch alerts' });
     }
 
-    res.json(data);
+    res.json((data ?? []).filter((row) => baseIds.includes(row.base_id) || cowIds.has(row.cow_id)));
   } catch (err) {
     console.error('[ALERTS] Server error:', err.message);
     res.status(500).json({ error: 'Unexpected server error' });

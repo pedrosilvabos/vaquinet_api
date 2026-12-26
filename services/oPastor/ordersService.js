@@ -4,6 +4,12 @@ import { opastorDb as supabase } from '../../config/supabase.js';
 // GET /orders
 export async function getAllOrders(req, res) {
   try {
+    const baseIds = req.authorizedBaseIds ?? [];
+    const { data: registry, error: registryError } = await supabase
+      .from('base_collar_registry').select('cow_id')
+      .eq('active', true).in('base_id', baseIds);
+    if (registryError) throw registryError;
+    const cowIds = new Set((registry ?? []).map((row) => row.cow_id).filter(Boolean));
     const { data, error } = await supabase
       .from('orders')
       .select('*')
@@ -14,7 +20,9 @@ export async function getAllOrders(req, res) {
       return res.status(500).json({ error: 'Failed to fetch orders' });
     }
 
-    res.json(data);
+    res.json((data ?? []).filter((order) =>
+      baseIds.includes(order.payload?.base_id) || cowIds.has(order.payload?.node_id),
+    ));
   } catch (err) {
     console.error('[ORDERS] Server error:', err.message);
     res.status(500).json({ error: 'Unexpected server error' });
