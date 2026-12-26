@@ -58,6 +58,7 @@ app.use('/opastor', opastorRouter);
 app.use('/trails', trailsRouter);
 
 // MQTT logging
+mqttService.start();
 mqttService.onMessage((topic, message) => {
   try {
     const payload = JSON.parse(message.toString());

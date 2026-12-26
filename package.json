@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node index.js",
     "demo:simulate": "node scripts/demoCowSimulator.js",
-    "test": "node --test"
+    "test": "node --import ./scripts/testBootstrap.js --test"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.8",

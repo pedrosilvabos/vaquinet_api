@@ -4,21 +4,6 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const MQTT_BROKER_URL = process.env.MQTT_BROKER_URL;
-
-if (!MQTT_BROKER_URL) {
-  throw new Error('❌ Missing MQTT_BROKER_URL in .env');
-}
-
-const MQTT_OPTIONS = {
-  username: process.env.MQTT_USERNAME,
-  password: process.env.MQTT_PASSWORD,
-  protocol: 'mqtts',
-  port: 8883,
-  reconnectPeriod: 5000,   // Retry every 5s if disconnected
-  connectTimeout: 10_000,  // 10s timeout for DNS/connect
-};
-
 export const TOPICS = {
   SENSOR: 'nodes/sensors',
   UPDATE: 'nodes/update',
@@ -29,58 +14,67 @@ export const TOPICS = {
   TELEMETRY: 'nodes/telemetry',
 };
 
-export const client = mqtt.connect(MQTT_BROKER_URL, MQTT_OPTIONS);
+export function createMqttService({ connect = mqtt.connect, env = process.env, logger = console } = {}) {
+  let client = null;
 
-// MQTT lifecycle
-client.on('connect', () => {
-  console.log('✅ MQTT connected');
-  client.subscribe('nodes/#', (err) => {
-    if (err) console.error('❌ Subscription error:', err.message);
-    else console.log('📡 Subscribed to nodes/#');
-  });
-});
+  // Connecting is an explicit server-startup action. Importing domain services
+  // in tests or tooling must not open a broker connection.
+  function start() {
+    if (client) return client;
 
-client.on('reconnect', () => {
-  console.log('🔁 MQTT reconnecting...');
-});
+    const brokerUrl = env.MQTT_BROKER_URL;
+    if (!brokerUrl) throw new Error('❌ Missing MQTT_BROKER_URL in .env');
 
-client.on('close', () => {
-  console.warn('⚠️ MQTT connection closed');
-});
+    client = connect(brokerUrl, {
+      username: env.MQTT_USERNAME,
+      password: env.MQTT_PASSWORD,
+      protocol: 'mqtts',
+      port: 8883,
+      reconnectPeriod: 5000,
+      connectTimeout: 10_000,
+    });
 
-client.on('offline', () => {
-  console.warn('⚠️ MQTT went offline');
-});
-
-client.on('error', (err) => {
-  console.error('❌ MQTT error:', err.message);
-});
-
-client.on('end', () => {
-  console.warn('⚠️ MQTT client ended');
-});
-
-// Publish (no DB, no JSON assumptions)
-export function publish(topic, payload, options = { qos: 1 }) {
-  if (!client.connected) {
-    console.warn('⚠️ MQTT not connected. Dropping publish to:', topic);
-    return;
+    client.on('connect', () => {
+      logger.log('✅ MQTT connected');
+      client.subscribe('nodes/#', (err) => {
+        if (err) logger.error('❌ Subscription error:', err.message);
+        else logger.log('📡 Subscribed to nodes/#');
+      });
+    });
+    client.on('reconnect', () => logger.log('🔁 MQTT reconnecting...'));
+    client.on('close', () => logger.warn('⚠️ MQTT connection closed'));
+    client.on('offline', () => logger.warn('⚠️ MQTT went offline'));
+    client.on('error', (err) => logger.error('❌ MQTT error:', err.message));
+    client.on('end', () => logger.warn('⚠️ MQTT client ended'));
+    return client;
   }
 
-  const message = typeof payload === 'string' ? payload : JSON.stringify(payload);
-  console.log(`[MQTT ➜] ${topic}: ${message}`);
-
-  client.publish(topic, message, options, (err) => {
-    if (err) {
-      console.error(`❌ MQTT publish to ${topic} failed:`, err.message);
+  function publish(topic, payload, options = { qos: 1 }) {
+    if (!client?.connected) {
+      logger.warn('⚠️ MQTT not connected. Dropping publish to:', topic);
+      return;
     }
-  });
+
+    const message = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    logger.log(`[MQTT ➜] ${topic}: ${message}`);
+    client.publish(topic, message, options, (err) => {
+      if (err) logger.error(`❌ MQTT publish to ${topic} failed:`, err.message);
+    });
+  }
+
+  function onMessage(callback) {
+    if (!client) return;
+    client.on('message', (topic, message) => callback(topic, message));
+  }
+
+  return { start, publish, onMessage, get client() { return client; } };
 }
 
-// Subscribe handler – give raw message to caller
-export function onMessage(callback) {
-  client.on('message', (topic, message) => {
-    // caller decides if/when to JSON.parse
-    callback(topic, message);
-  });
-}
+const defaultService = createMqttService();
+export let client = null;
+export const start = (...args) => {
+  client = defaultService.start(...args);
+  return client;
+};
+export const publish = (...args) => defaultService.publish(...args);
+export const onMessage = (...args) => defaultService.onMessage(...args);
