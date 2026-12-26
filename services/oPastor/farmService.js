@@ -236,13 +236,21 @@ function baseStatusOrderingTime(row) {
 }
 
 function isNewerBaseStatus(candidate, current) {
+  const candidateObserved = Date.parse(candidate?.observed_at);
+  const currentObserved = Date.parse(current?.observed_at);
+  const candidateHasObserved = Number.isFinite(candidateObserved);
+  const currentHasObserved = Number.isFinite(currentObserved);
+  if (candidateHasObserved !== currentHasObserved) return candidateHasObserved;
+  if (candidateHasObserved && candidateObserved !== currentObserved) {
+    return candidateObserved > currentObserved;
+  }
   const candidateTime = baseStatusOrderingTime(candidate);
   const currentTime = baseStatusOrderingTime(current);
   return candidateTime > currentTime ||
     (candidateTime === currentTime && String(candidate.id ?? "") > String(current.id ?? ""));
 }
 
-function latestByBaseId(rows) {
+export function latestByBaseId(rows) {
   const byBase = new Map();
 
   for (const row of rows || []) {
@@ -254,6 +262,37 @@ function latestByBaseId(rows) {
   }
 
   return [...byBase.values()].map(normalizeBaseStatus);
+}
+
+async function loadLatestBaseStatuses(db, baseIds) {
+  const rows = [];
+  const batchSize = 20;
+  for (let offset = 0; offset < baseIds.length; offset += batchSize) {
+    const batch = baseIds.slice(offset, offset + batchSize);
+    const results = await Promise.all(batch.map(async (baseId) => {
+      const { data, error } = await db.from("base_status")
+        .select("id,base_id,status_type,status_data,observed_at,battery_mv,battery_percent,created_at")
+        .eq("base_id", baseId)
+        .not("observed_at", "is", null)
+        .order("observed_at", { ascending: false, nullsFirst: false })
+        .order("id", { ascending: false })
+        .limit(1);
+      if (error) throw error;
+      const observed = Array.isArray(data) ? data[0] : data;
+      if (observed) return observed;
+      const fallback = await db.from("base_status")
+        .select("id,base_id,status_type,status_data,observed_at,battery_mv,battery_percent,created_at")
+        .eq("base_id", baseId)
+        .is("observed_at", null)
+        .order("created_at", { ascending: false, nullsFirst: false })
+        .order("id", { ascending: false })
+        .limit(1);
+      if (fallback.error) throw fallback.error;
+      return Array.isArray(fallback.data) ? fallback.data[0] : fallback.data;
+    }));
+    rows.push(...results.filter(Boolean));
+  }
+  return rows;
 }
 
 function normalizeBehavior(row) {
@@ -358,7 +397,6 @@ export async function getOverview(
         latestEventsResult,
         latestBehaviorResult,
         latestBaselineResult,
-        baseStatusResult,
         recentEventsResult,
         assignmentsResult,
         farmsBasesResult,
@@ -381,14 +419,6 @@ export async function getOverview(
         protectedDb
           .from("latest_animal_activity_baseline")
           .select("animal_id,farm_id,version,status,assessment,candidate_assessment,consecutive_recovery_windows,metric,current_score_avg,expected_score_avg,deviation_percent,robust_z,duration_minutes,anomaly_since,sample_days,sample_count,confidence,data_quality,time_bucket,timezone,observed_at"),
-        protectedDb
-          .from("base_status")
-          .select(
-            "id,base_id,status_type,status_data,observed_at,battery_mv,battery_percent,created_at",
-          )
-          .order("created_at", { ascending: false })
-          .order("id", { ascending: false })
-          .limit(1000),
         publicDb
           .from("node_events")
           .select("node_id,event_data,created_at")
@@ -409,10 +439,14 @@ export async function getOverview(
       if (latestEventsResult.error) throw latestEventsResult.error;
       if (latestBehaviorResult.error) throw latestBehaviorResult.error;
       if (latestBaselineResult.error) throw latestBaselineResult.error;
-      if (baseStatusResult.error) throw baseStatusResult.error;
       if (recentEventsResult.error) throw recentEventsResult.error;
       if (assignmentsResult.error) throw assignmentsResult.error;
       if (farmsBasesResult.error) throw farmsBasesResult.error;
+
+      const baseStatusRows = await loadLatestBaseStatuses(
+        protectedDb,
+        (farmsBasesResult.data || []).map((base) => base.id).filter(Boolean),
+      );
 
       const gpsConfigByNodeId = new Map(
         (gpsConfigResult.data || []).map((row) => [row.node_id, row]),
@@ -504,8 +538,8 @@ export async function getOverview(
       res.json({
         nodes: req.authorizedFarmId ? nodes.filter((node) => farmNodeIds.has(node.node_id)) : nodes,
         bases: req.authorizedFarmId
-          ? latestByBaseId(baseStatusResult.data).filter((base) => farmBaseIds.has(base.base_id))
-          : latestByBaseId(baseStatusResult.data),
+          ? latestByBaseId(baseStatusRows).filter((base) => farmBaseIds.has(base.base_id))
+          : latestByBaseId(baseStatusRows),
         herd_activity: req.authorizedFarmId ? null : (herdActivity.status === 'active' ? herdActivity : null),
       });
     } catch (err) {

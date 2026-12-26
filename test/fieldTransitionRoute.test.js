@@ -20,7 +20,7 @@ test('mounted field-transition route reaches auth middleware instead of Express 
       { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } },
     );
     assert.equal(response.status, 401);
-    assert.deepEqual(await response.json(), { error: 'Missing Bearer token' });
+    assert.deepEqual(await response.json(), { error: 'missing_user_session' });
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }

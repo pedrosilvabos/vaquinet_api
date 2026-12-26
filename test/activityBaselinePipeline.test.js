@@ -7,18 +7,46 @@ import activityBaselineService, {
 } from '../services/oPastor/activityBaselineService.js';
 
 function query(data, error = null) {
+  const filters = [];
+  const nullFilters = [];
+  const orders = [];
+  let maxRows = null;
+  const resultData = () => {
+    let rows = Array.isArray(data) ? [...data] : data;
+    if (Array.isArray(rows)) {
+      for (const [field, value] of filters) rows = rows.filter((row) => row?.[field] === value);
+      for (const [field, isNull] of nullFilters) rows = rows.filter((row) => (row?.[field] == null) === isNull);
+      for (const { field, ascending, nullsFirst } of [...orders].reverse()) {
+        rows.sort((a, b) => {
+          const av = a?.[field] ?? null;
+          const bv = b?.[field] ?? null;
+          if (av == null || bv == null) {
+            if (av == null && bv == null) return 0;
+            return (av == null ? (nullsFirst ? -1 : 1) : (nullsFirst ? 1 : -1));
+          }
+          const cmp = typeof av === 'string' && field.endsWith('_at')
+            ? Date.parse(av) - Date.parse(bv)
+            : String(av).localeCompare(String(bv));
+          return ascending ? cmp : -cmp;
+        });
+      }
+      if (maxRows != null) rows = rows.slice(0, maxRows);
+    }
+    return rows;
+  };
   const chain = {
     select() { return chain; },
-    eq() { return chain; },
+    eq(field, value) { filters.push([field, value]); return chain; },
     gte() { return chain; },
     lt() { return chain; },
-    order() { return chain; },
-    limit() { return chain; },
-    is() { return chain; },
+    order(field, options = {}) { orders.push({ field, ascending: options.ascending !== false, nullsFirst: options.nullsFirst === true }); return chain; },
+    limit(count) { maxRows = count; return chain; },
+    is(field, value) { nullFilters.push([field, value === null]); return chain; },
+    not(field, operator, value) { nullFilters.push([field, value !== null]); return chain; },
     in() { return chain; },
-    maybeSingle() { return Promise.resolve({ data, error }); },
-    single() { return Promise.resolve({ data, error }); },
-    then(resolve, reject) { return Promise.resolve({ data, error }).then(resolve, reject); },
+    maybeSingle() { return Promise.resolve({ data: resultData(), error }); },
+    single() { return Promise.resolve({ data: resultData(), error }); },
+    then(resolve, reject) { return Promise.resolve({ data: resultData(), error }).then(resolve, reject); },
   };
   return chain;
 }
@@ -106,7 +134,7 @@ test('baseline query failure is not converted into a missing-history result', as
   );
 });
 
-function overviewDb({ baseline = [], baselineError = null, assignments = [], bases = [], nodes } = {}) {
+function overviewDb({ baseline = [], baselineError = null, assignments = [], bases = [], baseStatus = [], nodes } = {}) {
   const publicResults = {
     nodes: nodes ?? [{ id: 'node-1', name: 'Demo Cow 01', created_at: '2026-10-01T00:00:00Z' }],
     node_gps_config: [],
@@ -115,7 +143,7 @@ function overviewDb({ baseline = [], baselineError = null, assignments = [], bas
       event_data: {}, created_at: '2026-10-05T12:00:00Z', animal_id: 'animal-1',
     }],
     latest_node_behavior: [],
-    base_status: [],
+    base_status: baseStatus,
     node_events: [],
   };
   return {
@@ -213,6 +241,74 @@ test('farm overview returns only nodes and Base telemetry owned by the authorize
   assert.deepEqual(res.body.nodes.map((node) => node.node_id), ['node-1']);
   assert.deepEqual(res.body.bases, []);
   assert.equal(res.body.herd_activity, null);
+});
+
+async function overviewBases(baseIds, baseStatus) {
+  const res = response();
+  const db = overviewDb({
+    bases: baseIds.map((id) => ({ id })),
+    baseStatus,
+  });
+  await getOverview({}, res, { publicDb: db, privilegedDb: db });
+  assert.equal(res.statusCode, 200);
+  return res.body.bases;
+}
+
+test('overview selects latest observed telemetry independently across cadences and ingestion order', async () => {
+  const bases = await overviewBases(['frequent', 'slow'], [
+    { id: 'f-old', base_id: 'frequent', observed_at: '2026-12-26T10:00:00Z', created_at: '2026-12-26T10:00:01Z', battery_percent: 40 },
+    { id: 's-new', base_id: 'slow', observed_at: '2026-12-26T09:00:00Z', created_at: '2026-12-26T12:00:00Z', battery_percent: 77 },
+    { id: 'f-new', base_id: 'frequent', observed_at: '2026-12-26T11:00:00Z', created_at: '2026-12-26T11:00:01Z', battery_percent: 80 },
+  ]);
+  assert.deepEqual(Object.fromEntries(bases.map((base) => [base.base_id, base.status_data.battery_percent])), {
+    frequent: 80,
+    slow: 77,
+  });
+});
+
+test('duplicate observed timestamps use descending record ID as a deterministic tie-break', async () => {
+  const bases = await overviewBases(['base-1'], [
+    { id: 'event-a', base_id: 'base-1', observed_at: '2026-12-26T11:00:00Z', created_at: '2026-12-26T11:00:02Z', battery_percent: 50 },
+    { id: 'event-b', base_id: 'base-1', observed_at: '2026-12-26T11:00:00Z', created_at: '2026-12-26T11:00:01Z', battery_percent: 60 },
+  ]);
+  assert.equal(bases[0].status_data.battery_percent, 60);
+});
+
+test('null observed timestamps use created time only when no observed telemetry exists', async () => {
+  const observed = await overviewBases(['base-observed'], [
+    { id: 'valid', base_id: 'base-observed', observed_at: '2026-12-26T09:00:00Z', created_at: '2026-12-26T09:00:01Z', battery_percent: 70 },
+    { id: 'late-upload', base_id: 'base-observed', observed_at: null, created_at: '2026-12-26T12:00:00Z', battery_percent: 99 },
+  ]);
+  assert.equal(observed[0].status_data.battery_percent, 70);
+
+  const legacy = await overviewBases(['base-legacy'], [
+    { id: 'legacy-a', base_id: 'base-legacy', observed_at: null, created_at: '2026-12-26T10:00:00Z', battery_percent: 30 },
+    { id: 'legacy-b', base_id: 'base-legacy', observed_at: null, created_at: '2026-12-26T11:00:00Z', battery_percent: 35 },
+  ]);
+  assert.equal(legacy[0].status_data.battery_percent, 35);
+});
+
+test('registered Base without telemetry is omitted rather than assigned another Base status', async () => {
+  const bases = await overviewBases(['configured', 'reporting'], [
+    { id: 'status-1', base_id: 'reporting', observed_at: '2026-12-26T11:00:00Z', created_at: '2026-12-26T11:00:01Z', battery_percent: 82 },
+  ]);
+  assert.deepEqual(bases.map((base) => base.base_id), ['reporting']);
+});
+
+test('a high-volume Base cannot exhaust a global window and hide another Base', async () => {
+  const records = Array.from({ length: 1100 }, (_, index) => ({
+    id: `busy-${String(index).padStart(4, '0')}`,
+    base_id: 'busy',
+    observed_at: new Date(Date.parse('2026-12-26T00:00:00Z') + index * 1000).toISOString(),
+    created_at: new Date(Date.parse('2026-12-26T00:00:00Z') + index * 1000).toISOString(),
+    battery_percent: index % 100,
+  }));
+  records.push({ id: 'quiet-latest', base_id: 'quiet', observed_at: '2026-12-25T00:00:00Z', created_at: '2026-12-26T13:00:00Z', battery_percent: 91 });
+  const bases = await overviewBases(['busy', 'quiet'], records);
+  assert.deepEqual(Object.fromEntries(bases.map((base) => [base.base_id, base.status_data.battery_percent])), {
+    busy: 99,
+    quiet: 91,
+  });
 });
 
 test('dedicated baseline endpoint returns a valid empty state', async () => {
