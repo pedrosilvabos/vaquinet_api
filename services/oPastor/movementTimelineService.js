@@ -1,12 +1,13 @@
 import { decodeMotionWindowScores } from './behavior/motionWindowDecoder.js';
 
-export const SUPPORTED_MOVEMENT_TIMELINE_RANGES = ['1h', '3h', '12h', '24h'];
+export const SUPPORTED_MOVEMENT_TIMELINE_RANGES = ['1h', '3h', '12h', '24h', '7d'];
 
 const RANGE_MS = {
   '1h': 60 * 60 * 1000,
   '3h': 3 * 60 * 60 * 1000,
   '12h': 12 * 60 * 60 * 1000,
   '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
 };
 
 const BUFFER_MS = 2 * 60 * 60 * 1000;
@@ -34,7 +35,7 @@ function normalizeRange(rawRange) {
   return { ok: true, range, rangeMs: RANGE_MS[range] };
 }
 
-function buildTimelineWindow(rawRange, now = new Date()) {
+export function buildMovementTimelineWindow(rawRange, now = new Date()) {
   const parsed = normalizeRange(rawRange);
   if (!parsed.ok) return parsed;
 
@@ -72,7 +73,7 @@ function upsertPoint(pointByTimestamp, point) {
 }
 
 export function buildMovementTimeline(events, rawRange, now = new Date()) {
-  const window = buildTimelineWindow(rawRange, now);
+  const window = buildMovementTimelineWindow(rawRange, now);
   if (!window.ok) {
     return {
       ok: false,
@@ -113,7 +114,7 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
 
     const decoded = decodeMotionWindowScores(motionWindow);
     const scores = decoded.decodedScores;
-    if (!Array.isArray(scores) || scores.length === 0) {
+    if (!Array.isArray(scores) || scores.length === 0 || decoded.countMismatch) {
       meta.events_skipped += 1;
       continue;
     }
@@ -149,6 +150,8 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
   return {
     ok: true,
     range: window.range,
+    range_start: window.rangeStart.toISOString(),
+    range_end: window.rangeEnd.toISOString(),
     interval_s: intervals_s.length === 1 ? intervals_s[0] : null,
     intervals_s,
     items,
@@ -157,6 +160,38 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
 }
 
 export function movementTimelineBufferStartIso(rawRange, now = new Date()) {
-  const window = buildTimelineWindow(rawRange, now);
+  const window = buildMovementTimelineWindow(rawRange, now);
   return window.ok ? window.bufferStart.toISOString() : null;
+}
+
+export const MOVEMENT_TIMELINE_PAGE_SIZE = 1000;
+
+// Supabase applies a default row cap unless a query is explicitly paged. Keep
+// fetching until a short page so seven-day results cannot be silently clipped.
+export async function fetchMovementTimelineEvents(supabase, nodeId, rangeStart, rangeEnd) {
+  const events = [];
+  let totalCount = null;
+  for (let offset = 0; totalCount === null || offset < totalCount;) {
+    const { data, error, count } = await supabase
+      .from('node_events')
+      .select('id,node_id,event_data,created_at', { count: 'exact' })
+      .eq('node_id', nodeId)
+      .gte('created_at', rangeStart)
+      .lte('created_at', rangeEnd)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + MOVEMENT_TIMELINE_PAGE_SIZE - 1);
+    if (error) throw error;
+    if (!Number.isInteger(count) || count < 0) {
+      throw new Error('Movement timeline query did not return an exact row count');
+    }
+    totalCount = count;
+    const page = Array.isArray(data) ? data : [];
+    if (page.length === 0 && offset < totalCount) {
+      throw new Error('Movement timeline pagination stopped before all rows were read');
+    }
+    events.push(...page);
+    offset += page.length;
+  }
+  return events;
 }

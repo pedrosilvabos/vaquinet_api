@@ -4,6 +4,7 @@ import { getDistance } from '../../utils/geoUtils.js';
 import {
   buildMovementTimeline,
   movementTimelineBufferStartIso,
+  fetchMovementTimelineEvents,
   SUPPORTED_MOVEMENT_TIMELINE_RANGES,
 } from './movementTimelineService.js';
 import {
@@ -614,7 +615,8 @@ async getLatestNodeEventById(req, res) {
       const range = typeof req.query.range === 'string' && req.query.range.trim()
         ? req.query.range.trim()
         : '1h';
-      const bufferStartIso = movementTimelineBufferStartIso(range);
+      const requestNow = new Date();
+      const bufferStartIso = movementTimelineBufferStartIso(range, requestNow);
 
       if (!bufferStartIso) {
         return res.status(400).json({
@@ -624,25 +626,22 @@ async getLatestNodeEventById(req, res) {
         });
       }
 
-      const rangeEndIso = new Date().toISOString();
-      const { data, error } = await supabase
-        .from('node_events')
-        .select('id,node_id,event_data,created_at')
-        .eq('node_id', id)
-        .gte('created_at', bufferStartIso)
-        .lte('created_at', rangeEndIso)
-        .order('created_at', { ascending: true });
-
-      if (error) {
+      const rangeEndIso = requestNow.toISOString();
+      let data;
+      try {
+        data = await fetchMovementTimelineEvents(supabase, id, bufferStartIso, rangeEndIso);
+      } catch (error) {
         console.error(`[GET] Error fetching movement timeline for node ${id}:`, error.message);
         return res.status(500).json({ error: 'Failed to fetch node movement timeline', details: error.message });
       }
 
-      const timeline = buildMovementTimeline(data ?? [], range, new Date(rangeEndIso));
+      const timeline = buildMovementTimeline(data, range, requestNow);
       return res.status(200).json({
         ok: true,
         node_id: id,
         range: timeline.range,
+        range_start: timeline.range_start,
+        range_end: timeline.range_end,
         interval_s: timeline.interval_s,
         intervals_s: timeline.intervals_s,
         items: timeline.items,
