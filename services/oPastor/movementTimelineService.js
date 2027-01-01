@@ -10,7 +10,7 @@ const RANGE_MS = {
   '7d': 7 * 24 * 60 * 60 * 1000,
 };
 
-const BUFFER_MS = 2 * 60 * 60 * 1000;
+const MAX_BASE_RECEIVED_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 function eventDataOf(event) {
   return event?.event_data && typeof event.event_data === 'object'
@@ -41,7 +41,7 @@ export function buildMovementTimelineWindow(rawRange, now = new Date()) {
 
   const rangeEnd = now;
   const rangeStart = new Date(rangeEnd.getTime() - parsed.rangeMs);
-  const bufferStart = new Date(rangeStart.getTime() - BUFFER_MS);
+  const bufferStart = rangeStart;
 
   return {
     ok: true,
@@ -86,6 +86,7 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
   const meta = {
     events_read: Array.isArray(events) ? events.length : 0,
     events_with_motion_window: 0,
+    events_without_placement: 0,
     events_skipped: 0,
     points_returned: 0,
     deduped_points: 0,
@@ -112,6 +113,37 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
       continue;
     }
 
+    const timestampState = event.base_received_at_state ?? 'legacy';
+    let anchorAt;
+    let timestampProvenance;
+    if (timestampState === 'unavailable') {
+      if (event.base_received_at != null) {
+        meta.events_skipped += 1;
+        continue;
+      }
+      meta.events_without_placement += 1;
+      continue;
+    }
+    if (timestampState === 'recorded') {
+      if (typeof event.base_received_at !== 'string' || !event.base_received_at.trim()) {
+        meta.events_skipped += 1;
+        continue;
+      }
+      anchorAt = new Date(event.base_received_at);
+      if (Number.isNaN(anchorAt.getTime()) ||
+          anchorAt.getTime() > eventCreatedAt.getTime() + MAX_BASE_RECEIVED_FUTURE_SKEW_MS) {
+        meta.events_skipped += 1;
+        continue;
+      }
+      timestampProvenance = 'base_received_at';
+    } else if (timestampState === 'legacy' && event.base_received_at == null) {
+      anchorAt = eventCreatedAt;
+      timestampProvenance = 'created_at_estimate';
+    } else {
+      meta.events_skipped += 1;
+      continue;
+    }
+
     const decoded = decodeMotionWindowScores(motionWindow);
     const scores = decoded.decodedScores;
     if (!Array.isArray(scores) || scores.length === 0 || decoded.countMismatch) {
@@ -120,7 +152,7 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
     }
 
     const intervalMs = intervalS * 1000;
-    const firstSampleAt = eventCreatedAt.getTime() - ((scores.length - 1) * intervalMs);
+    const firstSampleAt = anchorAt.getTime() - ((scores.length - 1) * intervalMs);
 
     for (let index = 0; index < scores.length; index += 1) {
       const sampleAt = new Date(firstSampleAt + (index * intervalMs));
@@ -133,6 +165,7 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
         interval_s: intervalS,
         sample_quality: decoded.sampleQuality,
         count_mismatch: decoded.countMismatch,
+        timestamp_provenance: timestampProvenance,
         event_created_at: eventCreatedAt.toISOString(),
       });
 
@@ -161,37 +194,68 @@ export function buildMovementTimeline(events, rawRange, now = new Date()) {
 
 export function movementTimelineBufferStartIso(rawRange, now = new Date()) {
   const window = buildMovementTimelineWindow(rawRange, now);
-  return window.ok ? window.bufferStart.toISOString() : null;
+  return window.ok ? window.rangeStart.toISOString() : null;
 }
 
 export const MOVEMENT_TIMELINE_PAGE_SIZE = 1000;
+export const MOVEMENT_TIMELINE_MAX_EVENTS = 3000;
+export const MOVEMENT_TIMELINE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-// Supabase applies a default row cap unless a query is explicitly paged. Keep
-// fetching until a short page so seven-day results cannot be silently clipped.
+export function movementTimelineLimitResponse(error) {
+  if (error?.code === 'movement_timeline_result_limit_exceeded') {
+    return {
+      status: 413,
+      body: { error: error.code, max_events: MOVEMENT_TIMELINE_MAX_EVENTS },
+    };
+  }
+  if (error?.code === 'movement_timeline_response_limit_exceeded') {
+    return {
+      status: 413,
+      body: { error: error.code, max_response_bytes: MOVEMENT_TIMELINE_MAX_RESPONSE_BYTES },
+    };
+  }
+  return null;
+}
+
+// The SQL function performs deterministic pages inside one PostgreSQL
+// statement snapshot. One RPC avoids offset drift from concurrent inserts.
 export async function fetchMovementTimelineEvents(supabase, nodeId, rangeStart, rangeEnd) {
+  const { data, error } = await supabase.rpc('get_movement_timeline_events', {
+    p_node_id: nodeId,
+    p_range_start: rangeStart,
+    p_range_end: rangeEnd,
+  });
+  if (error) {
+    if (error.code === 'P0001' &&
+        ['movement_timeline_result_limit_exceeded', 'movement_timeline_response_limit_exceeded']
+          .includes(error.message)) {
+      const limitError = new Error(error.message);
+      limitError.code = error.message;
+      throw limitError;
+    }
+    throw error;
+  }
+  if (!data || !Number.isInteger(Number(data.total_count)) || !Array.isArray(data.pages)) {
+    throw new Error('Movement timeline query did not return an exact row count and pages');
+  }
+  const totalCount = Number(data.total_count);
+  if (totalCount > MOVEMENT_TIMELINE_MAX_EVENTS) {
+    const limitError = new Error('movement_timeline_result_limit_exceeded');
+    limitError.code = 'movement_timeline_result_limit_exceeded';
+    throw limitError;
+  }
   const events = [];
-  let totalCount = null;
-  for (let offset = 0; totalCount === null || offset < totalCount;) {
-    const { data, error, count } = await supabase
-      .from('node_events')
-      .select('id,node_id,event_data,created_at', { count: 'exact' })
-      .eq('node_id', nodeId)
-      .gte('created_at', rangeStart)
-      .lte('created_at', rangeEnd)
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true })
-      .range(offset, offset + MOVEMENT_TIMELINE_PAGE_SIZE - 1);
-    if (error) throw error;
-    if (!Number.isInteger(count) || count < 0) {
-      throw new Error('Movement timeline query did not return an exact row count');
+  let expectedPage = 0;
+  for (const page of data.pages) {
+    if (!page || page.page !== expectedPage || !Array.isArray(page.rows) ||
+        page.rows.length === 0 || page.rows.length > MOVEMENT_TIMELINE_PAGE_SIZE) {
+      throw new Error('Movement timeline pagination returned an invalid or incomplete page');
     }
-    totalCount = count;
-    const page = Array.isArray(data) ? data : [];
-    if (page.length === 0 && offset < totalCount) {
-      throw new Error('Movement timeline pagination stopped before all rows were read');
-    }
-    events.push(...page);
-    offset += page.length;
+    events.push(...page.rows);
+    expectedPage += 1;
+  }
+  if (events.length !== totalCount) {
+    throw new Error('Movement timeline pagination stopped before all rows were read');
   }
   return events;
 }

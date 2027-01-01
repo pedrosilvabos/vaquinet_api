@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { opastorDb as defaultDb } from "../../config/supabase.js";
 import { analyzeNodeEvent as defaultAnalyzeNodeEvent } from "./behavior/behaviorAnalysisService.js";
+import { extractBaseReceivedAt } from "./baseReceivedAt.js";
 
 function stableValue(value) {
   if (Array.isArray(value)) return value.map(stableValue);
@@ -55,6 +56,8 @@ function validateRequest(body) {
   }
   try {
     const event = canonicalEvent(body.event);
+    const timestamp = extractBaseReceivedAt(event.event_data);
+    if (!timestamp.ok) return timestamp.error;
     if (eventDigest(event) !== body.payload_digest) return "payload_digest mismatch";
   } catch (error) {
     return error.message;
@@ -65,8 +68,16 @@ function validateRequest(body) {
 const eventSelect = "id,node_id,base_id,animal_id,event_data,created_at,producer_namespace,event_key,payload_digest";
 
 async function storeOrResolve(db, event, body) {
-  const row = {
+  const timestamp = extractBaseReceivedAt(event.event_data);
+  if (!timestamp.ok) throw new Error(timestamp.error);
+  const storedEvent = {
     ...event,
+    event_data: timestamp.eventData,
+    base_received_at: timestamp.value,
+    base_received_at_state: timestamp.state,
+  };
+  const row = {
+    ...storedEvent,
     producer_namespace: body.producer_namespace.trim(),
     event_key: body.event_key.trim(),
     payload_digest: body.payload_digest,

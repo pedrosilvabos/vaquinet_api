@@ -37,6 +37,68 @@ test("fresh v1 event returns stored receipt and one raw insert", async () => {
   assert.equal(db.calls.length, 1);
 });
 
+test("v1 preserves canonical digest while extracting timestamp into relational columns", async () => {
+  const timestampedEvent = {
+    ...event,
+    event_data: { ...event.event_data, base_received_at: "2026-01-01T10:00:00.123Z" },
+  };
+  const request = { ...body(), event: timestampedEvent, payload_digest: eventDigest(timestampedEvent) };
+  const db = dbMock({ inserted: { ...insertedRow, base_received_at: "2026-01-01T10:00:00.123Z", base_received_at_state: "recorded" } });
+  const res = response();
+  await createTelemetryV1Handler({ db })({ body: request }, res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(db.calls[0].rows[0].base_received_at, "2026-01-01T10:00:00.123Z");
+  assert.equal(db.calls[0].rows[0].base_received_at_state, "recorded");
+  assert.equal(Object.hasOwn(db.calls[0].rows[0].event_data, "base_received_at"), false);
+  assert.equal(db.calls[0].rows[0].payload_digest, request.payload_digest);
+});
+
+test("timestamped v1 retry remains idempotent after relational extraction", async () => {
+  const timestampedEvent = {
+    ...event,
+    event_data: { ...event.event_data, base_received_at: "2026-01-01T10:00:00.123Z" },
+  };
+  const request = { ...body(), event: timestampedEvent, payload_digest: eventDigest(timestampedEvent) };
+  const db = dbMock({ existing: {
+    ...insertedRow,
+    payload_digest: request.payload_digest,
+    base_received_at: "2026-01-01T10:00:00.123Z",
+    base_received_at_state: "recorded",
+  } });
+  const res = response();
+  await createTelemetryV1Handler({ db })({ body: request }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.storage.status, "already_stored");
+  assert.equal(db.calls[0].rows[0].payload_digest, request.payload_digest);
+});
+
+test("explicit null and absent timestamp map to unavailable and legacy respectively", async () => {
+  for (const [timestamp, expectedState] of [[null, "unavailable"], [undefined, "legacy"]]) {
+    const data = { ...event.event_data };
+    if (timestamp !== undefined) data.base_received_at = timestamp;
+    const candidate = { ...event, event_data: data };
+    const request = { ...body(), event: candidate, payload_digest: eventDigest(candidate) };
+    const db = dbMock({ inserted: insertedRow });
+    const res = response();
+    await createTelemetryV1Handler({ db })({ body: request }, res);
+    assert.equal(res.statusCode, 201);
+    assert.equal(db.calls[0].rows[0].base_received_at_state, expectedState);
+    assert.equal(db.calls[0].rows[0].base_received_at, null);
+  }
+});
+
+test("malformed timestamps are rejected before storage", async () => {
+  for (const timestamp of ["not-a-date", "2027-01-01", "2027-01-01T10:00:00Z+00:00"]) {
+    const candidate = { ...event, event_data: { ...event.event_data, base_received_at: timestamp } };
+    const request = { ...body(), event: candidate, payload_digest: eventDigest(candidate) };
+    const db = dbMock();
+    const res = response();
+    await createTelemetryV1Handler({ db })({ body: request }, res);
+    assert.equal(res.statusCode, 400);
+    assert.equal(db.calls.length, 0);
+  }
+});
+
 test("identical replay returns the same row as already_stored", async () => {
   const db = dbMock({ existing: insertedRow });
   const res = await run(db);
