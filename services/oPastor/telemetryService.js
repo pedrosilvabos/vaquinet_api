@@ -3,6 +3,7 @@ import { publish, TOPICS } from "../../utils/mqttService.js";
 import { createFenceBreachOrder } from "./ordersService.js";
 import { sendToTopic } from "../../fcm.js";
 import { analyzeNodeEvent } from "./behavior/behaviorAnalysisService.js";
+import { extractBaseReceivedAt } from "./baseReceivedAt.js";
 import {
   normalizeGpsQualityCheckpoints,
   normalizeOptionalGpsTimestamp,
@@ -139,6 +140,11 @@ export async function batchTelemetry(req, res) {
       });
       continue;
     }
+    const baseReceivedAt = extractBaseReceivedAt(eventData);
+    if (!baseReceivedAt.ok) {
+      results.push({ nodeId, status: "error", error: baseReceivedAt.error });
+      continue;
+    }
 
     try {
       // 1) upsert node metadata
@@ -196,6 +202,8 @@ export async function batchTelemetry(req, res) {
         node_id: nodeId,
         base_id: baseId,
         event_type: normalizedEventType,
+        base_received_at: baseReceivedAt.value,
+        base_received_at_state: baseReceivedAt.state,
         event_data: {
           telemetry_flags: telemetryFlags,
           simulation_step_key: normalizeOptionalText(

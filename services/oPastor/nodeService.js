@@ -5,6 +5,7 @@ import {
   buildMovementTimeline,
   movementTimelineBufferStartIso,
   fetchMovementTimelineEvents,
+  movementTimelineLimitResponse,
   SUPPORTED_MOVEMENT_TIMELINE_RANGES,
 } from './movementTimelineService.js';
 import {
@@ -631,6 +632,8 @@ async getLatestNodeEventById(req, res) {
       try {
         data = await fetchMovementTimelineEvents(supabase, id, bufferStartIso, rangeEndIso);
       } catch (error) {
+        const limitResponse = movementTimelineLimitResponse(error);
+        if (limitResponse) return res.status(limitResponse.status).json(limitResponse.body);
         console.error(`[GET] Error fetching movement timeline for node ${id}:`, error.message);
         return res.status(500).json({ error: 'Failed to fetch node movement timeline', details: error.message });
       }
